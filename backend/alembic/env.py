@@ -1,10 +1,9 @@
 """
 Alembic env.py — async-compatible migration environment.
-Reads DATABASE_URL from environment / .env for Railway/Supabase.
+Uses the application's own DATABASE_URL setting (environment or .env).
 """
 
 import asyncio
-import os
 from logging.config import fileConfig
 
 from sqlalchemy import pool
@@ -13,29 +12,20 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
 
-# Load .env file
-try:
-    from dotenv import load_dotenv
-    load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '..', '.env'))
-except ImportError:
-    pass
-
 # Import all models so Alembic can detect them
 import src.auth.models
 import src.sales.models  # noqa: F401
+from src.config import get_settings
 from src.database import Base
 
 config = context.config
 
-# Override sqlalchemy.url from environment variable (supports Supabase/Railway)
-db_url = os.environ.get("DATABASE_URL", "")
-if db_url:
-    # Alembic needs sync driver; swap asyncpg → psycopg2
-    sync_url = db_url.replace("+asyncpg", "+psycopg2")
-    config.set_main_option("sqlalchemy.url", sync_url)
+# Migrations run through the async engine below, so keep the asyncpg driver.
+# "%" is doubled because ConfigParser would otherwise interpolate it (e.g. in passwords).
+config.set_main_option("sqlalchemy.url", get_settings().DATABASE_URL.replace("%", "%%"))
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

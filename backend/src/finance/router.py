@@ -8,12 +8,13 @@ from datetime import date
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import Integer, cast, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth.dependencies import get_current_user, require_permission
 from src.auth.models import User
-from src.common.exceptions import NotFoundError
+from src.common.exceptions import AlreadyExistsError, NotFoundError
 from src.common.schemas import PaginatedResponse, SuccessResponse
 from src.database import get_db
 from src.finance.schemas import (
@@ -26,6 +27,7 @@ from src.finance.schemas import (
     InvoiceUpdate,
 )
 from src.sales.models import Expense, Invoice, Order
+from src.sales.service import SalesService
 
 router = APIRouter(prefix="/finance", tags=["Finance"])
 
@@ -158,6 +160,18 @@ async def list_invoices(
     )
 
 
+async def _next_invoice_number(db: AsyncSession, org_id: uuid.UUID, year: int) -> str:
+    """Next INV-<year>-<n> for this organization.
+
+    Uses the highest existing number, not a row count, so deletions cannot cause reuse
+    of a live number. The transaction-scoped lock serializes concurrent requests per tenant.
+    """
+    await db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(f"invoice:{org_id}", 0))))
+    suffix = func.substring(Invoice.invoice_number, rf"^INV-{year}-(\d{{1,9}})$")
+    highest = await db.scalar(select(func.max(cast(suffix, Integer))).where(Invoice.org_id == org_id))
+    return f"INV-{year}-{(highest or 0) + 1:04d}"
+
+
 @router.post("/invoices", response_model=SuccessResponse[InvoiceResponse], status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_permission("invoices", "create"))])
 async def create_invoice(
     data: InvoiceCreate,
@@ -165,10 +179,10 @@ async def create_invoice(
     user: User = Depends(get_current_user),
 ):
     """Create a new invoice."""
-    invoice_number = data.invoice_number
-    if not invoice_number:
-        count = await db.scalar(select(func.count(Invoice.id)).where(Invoice.org_id == user.org_id)) or 0
-        invoice_number = f"INV-2026-{str(count + 1).zfill(4)}"
+    if data.customer_id:
+        await SalesService(db, user.org_id).get_customer(data.customer_id)
+
+    invoice_number = data.invoice_number or await _next_invoice_number(db, user.org_id, data.issue_date.year)
 
     total_amount = data.subtotal + data.tax_amount - data.discount_amount
 
@@ -181,7 +195,12 @@ async def create_invoice(
         **inv_data,
     )
     db.add(invoice)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        if "uq_invoices_org_id_invoice_number" in str(exc.orig):
+            raise AlreadyExistsError("Invoice", "number") from exc
+        raise
     return SuccessResponse(message="Invoice created", data=InvoiceResponse.model_validate(invoice))
 
 

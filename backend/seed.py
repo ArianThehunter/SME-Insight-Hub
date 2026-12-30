@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Bangladesh SME Seed Data — Populates database with realistic demo data.
-Run: python seed.py
+Run: python seed.py (applies pending Alembic migrations first)
 
 Creates:
 - 1 demo organization (Acme Corporation Ltd.)
@@ -25,12 +25,14 @@ import random
 from datetime import date, timedelta
 from decimal import Decimal
 
+from alembic.config import Config
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from alembic import command
 from src.auth.models import Organization, Role, User
 from src.common.enums import UserRole
 from src.common.security import hash_password
-from src.database import Base, async_session_factory, engine
+from src.database import async_session_factory
 from src.sales.models import (
     Customer,
     Expense,
@@ -46,11 +48,13 @@ DEMO_EMAIL = "admin@acmecorp.com"
 DEMO_PASSWORD = "Demo@1234"
 
 
-async def create_tables():
-    """Create all tables from models."""
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    print("✅ Tables created")
+def run_migrations():
+    """Bring the schema to the latest migration (same path as production)."""
+    root = os.path.dirname(os.path.abspath(__file__))
+    config = Config(os.path.join(root, "alembic.ini"))
+    config.set_main_option("script_location", os.path.join(root, "alembic"))
+    command.upgrade(config, "head")
+    print("✅ Schema is up to date")
 
 
 async def seed(db: AsyncSession):
@@ -325,9 +329,6 @@ async def seed(db: AsyncSession):
 
 
 async def main():
-    print("Creating database tables...")
-    await create_tables()
-
     async with async_session_factory() as db:
         try:
             # Check if already seeded
@@ -349,4 +350,5 @@ async def main():
 
 
 if __name__ == "__main__":
+    run_migrations()  # runs its own event loop, so it must stay outside main()
     asyncio.run(main())
