@@ -7,7 +7,7 @@ import re
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -116,7 +116,11 @@ class AuthService:
         return tokens
 
     async def refresh(self, refresh_token_str: str) -> TokenResponse:
-        """Refresh access token using a valid refresh token."""
+        """Exchange a refresh token for a new pair, revoking the old one.
+
+        Seeing an exchanged token again means two parties hold it. We cannot tell which one is
+        legitimate, so that whole login ends.
+        """
         try:
             payload = decode_token(refresh_token_str)
             if not verify_token_type(payload, "refresh"):
@@ -127,15 +131,15 @@ class AuthService:
         user_id = uuid.UUID(payload["sub"])
         token_hash = self._hash_token(refresh_token_str)
 
-        # Verify token exists and is not revoked
+        await self._lock_user_tokens(user_id)
         result = await self.db.execute(
-            select(RefreshToken).where(
-                RefreshToken.token_hash == token_hash,
-                RefreshToken.is_revoked.is_(False),
-            )
+            select(RefreshToken).where(RefreshToken.token_hash == token_hash, RefreshToken.user_id == user_id)
         )
         stored_token = result.scalar_one_or_none()
         if not stored_token:
+            raise AuthenticationError("Token has been revoked")
+        if stored_token.is_revoked:
+            await self._revoke_family(stored_token)
             raise AuthenticationError("Token has been revoked")
 
         # Revoke old token
@@ -152,10 +156,11 @@ class AuthService:
             raise AuthenticationError("User not found or inactive")
 
         # Generate new token pair
-        return await self._create_token_pair(user_obj)
+        return await self._create_token_pair(user_obj, family_id=stored_token.family_id)
 
     async def logout(self, user_id: uuid.UUID) -> None:
         """Revoke all refresh tokens for a user."""
+        await self._lock_user_tokens(user_id)
         result = await self.db.execute(
             select(RefreshToken).where(
                 RefreshToken.user_id == user_id,
@@ -179,8 +184,28 @@ class AuthService:
         return result.scalar_one_or_none()
 
     # ── Private Helpers ────────────────────────────────────────────
-    async def _create_token_pair(self, user: User) -> TokenResponse:
-        """Create access + refresh token pair."""
+    async def _lock_user_tokens(self, user_id: uuid.UUID) -> None:
+        """Make token changes for one user run one at a time, until the transaction ends."""
+        await self.db.execute(select(User.id).where(User.id == user_id).with_for_update(key_share=True))
+
+    async def _revoke_family(self, token: RefreshToken) -> None:
+        """Revoke every live token descended from the same login as `token`."""
+        revoked = await self.db.execute(
+            update(RefreshToken)
+            .where(RefreshToken.family_id == token.family_id, RefreshToken.is_revoked.is_(False))
+            .values(is_revoked=True)
+            .returning(RefreshToken.id)
+        )
+        if not revoked.all():
+            return  # already ended, for example by logging out
+        org_id = await self.db.scalar(select(User.org_id).where(User.id == token.user_id))
+        if org_id:
+            await self._log_action(org_id, token.user_id, "refresh_token_reuse", "user", str(token.user_id))
+        # The caller raises next, which would roll this back
+        await self.db.commit()
+
+    async def _create_token_pair(self, user: User, family_id: uuid.UUID | None = None) -> TokenResponse:
+        """Create access + refresh token pair, starting a new family unless one is given."""
         access_token = create_access_token(
             user_id=user.id,
             org_id=user.org_id,
@@ -192,6 +217,7 @@ class AuthService:
         token_record = RefreshToken(
             token_hash=self._hash_token(refresh_token),
             user_id=user.id,
+            family_id=family_id or uuid.uuid4(),
             expires_at=datetime.now(UTC) + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS),
         )
         self.db.add(token_record)

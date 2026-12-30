@@ -8,9 +8,8 @@ from typing import Any, cast
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
+from slowapi.middleware import SlowAPIMiddleware
 
 from src.common.exceptions import (
     AppException,
@@ -18,7 +17,9 @@ from src.common.exceptions import (
     generic_exception_handler,
     http_exception_handler,
 )
-from src.config import get_settings
+from src.common.rate_limit import limiter, rate_limit_exceeded_handler
+from src.config import PUBLIC_JWT_SECRETS, get_settings
+from src.middleware.body_limit import BodySizeLimitMiddleware
 from src.middleware.logging import RequestLoggingMiddleware
 
 settings = get_settings()
@@ -47,9 +48,6 @@ if settings.SENTRY_DSN:
     )
     logger.info("🛡️ Sentry error tracking and telemetry initialized")
 
-# ── Rate Limiter ──────────────────────────────────────────────────
-limiter = Limiter(key_func=get_remote_address, default_limits=[settings.RATE_LIMIT_DEFAULT])
-
 
 # ── Lifespan ──────────────────────────────────────────────────────
 @asynccontextmanager
@@ -57,6 +55,8 @@ async def lifespan(app: FastAPI):
     """Application startup and shutdown events."""
     logger.info(f"🚀 Starting {settings.APP_NAME} v{settings.APP_VERSION}")
     logger.info(f"📦 Environment: {settings.ENVIRONMENT}")
+    if settings.JWT_SECRET_KEY in PUBLIC_JWT_SECRETS:
+        logger.warning("JWT_SECRET_KEY is a public default: anyone can forge logins. Use it for local work only.")
     yield
     logger.info(f"🛑 Shutting down {settings.APP_NAME}")
 
@@ -95,7 +95,17 @@ def create_app() -> FastAPI:
         ],
     )
 
-    # ── Middleware ─────────────────────────────────────────────
+    # ── Middleware (the last one added runs first) ────────────
+    # Allow 1MB on top of the file limit for multipart framing
+    app.add_middleware(BodySizeLimitMiddleware, max_bytes=(settings.MAX_UPLOAD_SIZE_MB + 1) * 1024 * 1024)
+
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
+    app.add_middleware(SlowAPIMiddleware)
+
+    app.add_middleware(RequestLoggingMiddleware)
+
+    # Outermost, so that browsers can also read rate-limit responses
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.CORS_ORIGINS,
@@ -104,11 +114,6 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
         expose_headers=["X-Request-ID", "X-Response-Time"],
     )
-    app.add_middleware(RequestLoggingMiddleware)
-
-    # Rate limiter
-    app.state.limiter = limiter
-    app.add_exception_handler(RateLimitExceeded, cast(Any, _rate_limit_exceeded_handler))
 
     # ── Exception Handlers ────────────────────────────────────
     app.add_exception_handler(AppException, cast(Any, app_exception_handler))
@@ -132,6 +137,7 @@ def create_app() -> FastAPI:
 
     # ── Health Check ──────────────────────────────────────────
     @app.get("/health", tags=["Health"])
+    @limiter.exempt
     async def health_check():
         """Application health check endpoint."""
         return {

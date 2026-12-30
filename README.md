@@ -69,6 +69,12 @@ After changing a model, generate a migration and review it before committing:
 cd backend && alembic revision --autogenerate -m "describe the change"
 ```
 
+### Deploying
+
+Set `ENVIRONMENT=production` and a private `JWT_SECRET_KEY` (`openssl rand -hex 32`); the API refuses
+to start in production without one. Behind a reverse proxy, also set `FORWARDED_ALLOW_IPS` so rate
+limits see real client addresses. [.env.example](.env.example) describes every setting.
+
 ### Tests
 
 The integration tests make real HTTP requests against a real PostgreSQL 16, and fail rather than
@@ -80,8 +86,8 @@ cd backend
 DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/test_db pytest
 ```
 
-They cover registration, token rotation, orders, invoice numbering, tenant isolation, and whether
-the migrations match the models. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
+They cover registration, token rotation and reuse, orders, invoice numbering, tenant isolation, rate
+limits, malicious uploads, and whether the migrations match the models. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
 
 ---
 
@@ -91,7 +97,7 @@ the migrations match the models. See [ARCHITECTURE.md](ARCHITECTURE.md) for the 
 - **JWT Authentication** — Secure login with short-lived access tokens and rotating refresh tokens.
 - **Async API** — FastAPI with `asyncpg` for non-blocking database queries.
 - **Containerized** — Full Docker Compose setup for reproducible local development and deployment.
-- **Rate Limiting** — Built-in per-route rate limiting to protect API endpoints.
+- **Rate Limiting** — 100 requests per minute per client, and 10 per minute on each of login, registration and token refresh.
 - **CI/CD** — Automated workflows via GitHub Actions.
 
 
