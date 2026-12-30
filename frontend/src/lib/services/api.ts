@@ -35,60 +35,69 @@ function getRefreshToken(): string | null {
 	return localStorage.getItem('sme-refresh-token');
 }
 
-async function refreshAccessToken(): Promise<string | null> {
-	const refreshToken = getRefreshToken();
-	if (!refreshToken) return null;
-
-	try {
-		const res = await fetch(`${API_BASE}/auth/refresh`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ refresh_token: refreshToken })
-		});
-
-		if (!res.ok) return null;
-
-		const json = await res.json();
-		const newToken = json.data?.access_token;
-		const newRefresh = json.data?.refresh_token;
-
-		if (newToken && browser) {
-			localStorage.setItem('sme-access-token', newToken);
-			if (newRefresh) localStorage.setItem('sme-refresh-token', newRefresh);
-		}
-
-		return newToken;
-	} catch {
-		return null;
-	}
-}
-
 /**
- * Core fetch wrapper with automatic JWT injection and token refresh.
+ * Exchange the refresh token for a new pair.
+ *
+ * The backend treats a reused refresh token as stolen and ends the session, so only one refresh
+ * may run at a time. `staleToken` is the access token that was rejected: if the stored one has
+ * changed by the time we hold the lock, another request or tab already refreshed it.
  */
-export async function apiFetch<T = unknown>(
-	endpoint: string,
-	options: RequestInit = {}
-): Promise<T> {
-	const url = `${API_BASE}${endpoint}`;
-	const token = getAccessToken();
+async function refreshAccessToken(staleToken: string): Promise<string | null> {
+	const refresh = async (): Promise<string | null> => {
+		const current = getAccessToken();
+		if (current !== staleToken) return current;
 
-	const headers: Record<string, string> = {
-		'Content-Type': 'application/json',
-		...((options.headers as Record<string, string>) || {})
+		const refreshToken = getRefreshToken();
+		if (!refreshToken) return null;
+
+		try {
+			const res = await fetch(`${API_BASE}/auth/refresh`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ refresh_token: refreshToken })
+			});
+			if (!res.ok) return null;
+
+			const { access_token, refresh_token } = (await res.json()).data;
+			// Do not restore a session that was signed out while we waited
+			if (getRefreshToken() !== refreshToken) return null;
+			localStorage.setItem('sme-access-token', access_token);
+			localStorage.setItem('sme-refresh-token', refresh_token);
+			return access_token;
+		} catch {
+			return null;
+		}
 	};
 
-	if (token) {
-		headers['Authorization'] = `Bearer ${token}`;
+	// Web Locks cover every tab, but browsers only provide them on HTTPS and localhost
+	if (navigator.locks) return navigator.locks.request('sme-token-refresh', refresh);
+	refreshInFlight ??= refresh().finally(() => (refreshInFlight = null));
+	return refreshInFlight;
+}
+
+let refreshInFlight: Promise<string | null> | null = null;
+
+/**
+ * Send a request with JWT injection and token refresh. Throws ApiError unless it succeeds.
+ */
+async function apiRequest(endpoint: string, options: RequestInit = {}): Promise<Response> {
+	const url = `${API_BASE}${endpoint}`;
+	const token = getAccessToken();
+	const headers = new Headers(options.headers);
+
+	// The browser sets the multipart boundary itself for FormData
+	if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
+		headers.set('Content-Type', 'application/json');
 	}
+	if (token) headers.set('Authorization', `Bearer ${token}`);
 
 	let res = await fetch(url, { ...options, headers });
 
 	// Auto-refresh on 401
 	if (res.status === 401 && token) {
-		const newToken = await refreshAccessToken();
+		const newToken = await refreshAccessToken(token);
 		if (newToken) {
-			headers['Authorization'] = `Bearer ${newToken}`;
+			headers.set('Authorization', `Bearer ${newToken}`);
 			res = await fetch(url, { ...options, headers });
 		}
 	}
@@ -102,16 +111,35 @@ export async function apiFetch<T = unknown>(
 		}
 
 		throw new ApiError(
-			errorData.message || errorData.detail || `Request failed (${res.status})`,
+			errorData.message ||
+				(typeof errorData.detail === 'string' && errorData.detail) ||
+				`Request failed (${res.status})`,
 			res.status,
 			errorData.errors
 		);
 	}
 
+	return res;
+}
+
+/**
+ * Core fetch wrapper for JSON responses.
+ */
+export async function apiFetch<T = unknown>(
+	endpoint: string,
+	options: RequestInit = {}
+): Promise<T> {
+	const res = await apiRequest(endpoint, options);
+
 	// Handle 204 No Content
 	if (res.status === 204) return undefined as T;
 
 	return res.json();
+}
+
+/** Download a file without putting the access token in a URL. */
+export async function apiDownload(endpoint: string): Promise<Blob> {
+	return (await apiRequest(endpoint)).blob();
 }
 
 // ── Convenience Methods ──────────────────────────────────────────

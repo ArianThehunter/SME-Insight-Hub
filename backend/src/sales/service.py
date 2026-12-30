@@ -114,6 +114,12 @@ class SalesService:
         return product
 
     async def create_product(self, data: ProductCreate) -> Product:
+        if data.supplier_id:
+            owned = await self.db.scalar(
+                select(Supplier.id).where(Supplier.id == data.supplier_id, Supplier.org_id == self.org_id)
+            )
+            if not owned:
+                raise NotFoundError("Supplier", str(data.supplier_id))
         product = Product(org_id=self.org_id, **data.model_dump())
         self.db.add(product)
         await self.db.flush()
@@ -161,17 +167,40 @@ class SalesService:
             raise NotFoundError("Order", str(order_id))
         return order
 
+    async def _require_own_products(self, product_ids: set[uuid.UUID]) -> None:
+        """Raise NotFoundError unless every product belongs to this organization."""
+        result = await self.db.execute(
+            select(Product.id).where(Product.id.in_(product_ids), Product.org_id == self.org_id)
+        )
+        missing = product_ids - set(result.scalars().all())
+        if missing:
+            raise NotFoundError("Product", str(min(missing)))
+
     async def create_order(self, data: OrderCreate, created_by: uuid.UUID) -> Order:
+        # Foreign keys only prove the rows exist, not that this tenant owns them
+        await self.get_customer(data.customer_id)
+        await self._require_own_products({item.product_id for item in data.items})
+
         # Generate order number
         count = await self.db.scalar(select(func.count(Order.id)).where(Order.org_id == self.org_id)) or 0
         order_number = f"ORD-{uuid.uuid4().hex[:4].upper()}-{str(count + 1).zfill(4)}"
 
         subtotal = Decimal(0)
-        items_data = []
+        items: list[OrderItem] = []
         for item in data.items:
             line_total = item.quantity * item.unit_price - item.discount
             subtotal += line_total
-            items_data.append((item, line_total))
+            items.append(
+                OrderItem(
+                    org_id=self.org_id,
+                    product_id=item.product_id,
+                    quantity=item.quantity,
+                    unit_price=item.unit_price,
+                    discount=item.discount,
+                    tax=Decimal(0),
+                    total_price=line_total,
+                )
+            )
 
         order = Order(
             org_id=self.org_id,
@@ -184,23 +213,9 @@ class SalesService:
             payment_method=data.payment_method,
             subtotal=subtotal,
             total_amount=subtotal,
+            items=items,  # set here so serializing the response needs no lazy load
         )
         self.db.add(order)
-        await self.db.flush()
-
-        for item_data, line_total in items_data:
-            order_item = OrderItem(
-                org_id=self.org_id,
-                order_id=order.id,
-                product_id=item_data.product_id,
-                quantity=item_data.quantity,
-                unit_price=item_data.unit_price,
-                discount=item_data.discount,
-                tax=Decimal(0),
-                total_price=line_total,
-            )
-            self.db.add(order_item)
-
         await self.db.flush()
         return order
 

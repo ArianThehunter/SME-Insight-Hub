@@ -16,8 +16,7 @@
 		X,
 		Plus
 	} from '@lucide/svelte';
-	import { api } from '$lib/services/api';
-	import { authStore } from '$lib/stores/auth.svelte';
+	import { apiDownload, apiFetch } from '$lib/services/api';
 
 	type UploadStatus = 'idle' | 'uploading' | 'success' | 'error';
 
@@ -34,6 +33,7 @@
 	let dragOver = $state(false);
 	let files = $state<UploadedFile[]>([]);
 	let selectedDocType = $state('other');
+	let templateError = $state('');
 	let fileInput: HTMLInputElement;
 
 	const docTypes = [
@@ -109,25 +109,12 @@
 		formData.append('document_type', selectedDocType);
 
 		try {
-			const res = await fetch(
-				`${import.meta.env.PUBLIC_API_URL || '/api/v1'}/documents/upload?document_type=${selectedDocType}`,
-				{
-					method: 'POST',
-					headers: {
-						Authorization: `Bearer ${localStorage.getItem('sme-access-token') || ''}`
-					},
-					body: formData
-				}
+			const json = await apiFetch<{ data: { id: string } }>(
+				`/documents/upload?document_type=${selectedDocType}`,
+				{ method: 'POST', body: formData }
 			);
-
-			if (!res.ok) {
-				const err = await res.json();
-				throw new Error(err.detail || 'Upload failed');
-			}
-
-			const json = await res.json();
 			files = files.map((f) =>
-				f.id === id ? { ...f, status: 'success', docId: json.data?.id } : f
+				f.id === id ? { ...f, status: 'success', docId: json.data.id } : f
 			);
 		} catch (err: any) {
 			files = files.map((f) => (f.id === id ? { ...f, status: 'error', error: err.message } : f));
@@ -139,9 +126,18 @@
 	}
 
 	async function downloadTemplate(type: string) {
-		const token = localStorage.getItem('sme-access-token') || '';
-		const base = import.meta.env.PUBLIC_API_URL || '/api/v1';
-		window.open(`${base}/documents/templates/${type}?token=${token}`, '_blank');
+		templateError = '';
+		try {
+			const url = URL.createObjectURL(await apiDownload(`/documents/templates/${type}`));
+			const link = document.createElement('a');
+			link.href = url;
+			link.download = `${type}_template.csv`;
+			link.click();
+			// Give the browser time to start reading the file before releasing it
+			setTimeout(() => URL.revokeObjectURL(url), 10_000);
+		} catch (err: any) {
+			templateError = err.message || 'Download failed. Please try again.';
+		}
 	}
 </script>
 
@@ -237,7 +233,7 @@
 									{/if}
 								{:else if file.status === 'error'}
 									<AlertCircle size={16} class="text-danger" />
-									<span class="error-msg">{file.error}</span>
+									<span class="error-msg" title={file.error}>{file.error}</span>
 								{/if}
 							</div>
 							<button
@@ -260,6 +256,10 @@
 				<p class="section-desc">
 					Download a template, fill it with your data, then upload it as a CSV or Excel file.
 				</p>
+
+				{#if templateError}
+					<p class="template-error" role="alert">{templateError}</p>
+				{/if}
 
 				<div class="template-list">
 					{#each templates as tmpl}
@@ -485,6 +485,11 @@
 		color: var(--color-accent);
 		text-decoration: none;
 		font-weight: 600;
+	}
+	.template-error {
+		font-size: 0.75rem;
+		color: var(--color-danger);
+		margin: 0 0 8px;
 	}
 	.error-msg {
 		font-size: 0.6875rem;

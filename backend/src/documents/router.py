@@ -10,8 +10,10 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -27,42 +29,27 @@ from src.documents.schemas import (
     DocumentListResponse,
     DocumentUploadResponse,
 )
+from src.documents.validation import CSV, JPEG, PDF, PNG, XLS, XLSX, parse_rows, read_limited, verify_file_type
 from src.sales.models import Document
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 settings = get_settings()
 
-# Allowed MIME types
-ALLOWED_TYPES = {
-    "application/pdf": "pdf",
-    "image/png": "png",
-    "image/jpeg": "jpg",
-    "text/csv": "csv",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
-    "application/vnd.ms-excel": "xls",
-}
+MAX_UPLOAD_BYTES = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
+MAX_XLSX_UNPACKED_BYTES = settings.MAX_XLSX_UNPACKED_MB * 1024 * 1024
+
+# Allowed MIME types and the extension each is stored under
+ALLOWED_TYPES = {PDF: "pdf", PNG: "png", JPEG: "jpg", CSV: "csv", XLSX: "xlsx", XLS: "xls"}
 
 
-async def _save_file(file: UploadFile, upload_dir: str) -> tuple[str, str, int]:
-    """Save an uploaded file to disk. Returns (stored_filename, file_path, size)."""
-    os.makedirs(upload_dir, exist_ok=True)
-    ext = ALLOWED_TYPES.get(file.content_type or "", "bin")
-    stored_name = f"{uuid.uuid4().hex}.{ext}"
-    file_path = os.path.join(upload_dir, stored_name)
-
-    content = await file.read()
-    file_size = len(content)
-
-    if file_size > settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File exceeds maximum size of {settings.MAX_UPLOAD_SIZE_MB}MB",
-        )
-
+def _save_file(content: bytes, mime_type: str) -> tuple[str, str]:
+    """Write verified content under a random name. Returns (stored_filename, file_path)."""
+    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    stored_name = f"{uuid.uuid4().hex}.{ALLOWED_TYPES[mime_type]}"
+    file_path = os.path.join(settings.UPLOAD_DIR, stored_name)
     with open(file_path, "wb") as f:
         f.write(content)
-
-    return stored_name, file_path, file_size
+    return stored_name, file_path
 
 
 @router.post(
@@ -89,15 +76,17 @@ async def upload_document(
             detail=f"Unsupported file type: {file.content_type}. Allowed: PDF, PNG, JPG, CSV, XLSX",
         )
 
-    stored_name, file_path, file_size = await _save_file(file, settings.UPLOAD_DIR)
+    content = await read_limited(file, MAX_UPLOAD_BYTES)
+    mime_type = verify_file_type(content, file.content_type, file.filename, MAX_XLSX_UNPACKED_BYTES)
+    stored_name, file_path = await run_in_threadpool(_save_file, content, mime_type)
 
     doc = Document(
         org_id=user.org_id,
         filename=stored_name,
         original_filename=file.filename or stored_name,
         file_path=file_path,
-        file_size=file_size,
-        mime_type=file.content_type,
+        file_size=len(content),
+        mime_type=mime_type,
         document_type=document_type.value,
         status=DocumentStatus.UPLOADED.value,
         uploaded_by=user.id,
@@ -224,6 +213,7 @@ async def process_document(
 @router.get(
     "/templates/{data_type}",
     summary="Download a CSV template for bulk data import",
+    dependencies=[Depends(get_current_user)],
 )
 async def download_template(data_type: str):
     """
@@ -349,31 +339,23 @@ async def import_csv(
     Bulk import customers, products, expenses, or invoices from CSV.
     Download a template first from GET /documents/templates/{data_type}.
     """
-    if file.content_type not in ["text/csv", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"]:
+    content = await read_limited(file, MAX_UPLOAD_BYTES)
+    mime_type = verify_file_type(content, file.content_type, file.filename, MAX_XLSX_UNPACKED_BYTES)
+    if mime_type not in (CSV, XLSX):
         raise HTTPException(status_code=415, detail="Only CSV and XLSX files are accepted for import")
 
-    content = await file.read()
+    try:
+        rows = await run_in_threadpool(parse_rows, content, mime_type, settings.MAX_IMPORT_ROWS)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail="The file could not be read as a table") from e
+
     rows_processed = 0
     rows_inserted = 0
     errors = []
 
     try:
-        if file.content_type == "text/csv":
-            # Decode CSV (handle BOM from Excel)
-            text = content.decode("utf-8-sig")
-            reader = csv.DictReader(io.StringIO(text))
-            rows = list(reader)
-        else:
-            # Excel import
-            import openpyxl
-            wb = openpyxl.load_workbook(io.BytesIO(content))
-            ws = wb.active
-            headers = [cell.value for cell in ws[1]]
-            rows = []
-            for row in ws.iter_rows(min_row=2, values_only=True):
-                if any(cell is not None for cell in row):
-                    rows.append(dict(zip(headers, row, strict=False)))
-
         for i, row in enumerate(rows, start=2):
             rows_processed += 1
             try:
@@ -436,8 +418,9 @@ async def import_csv(
         if rows_inserted > 0:
             await db.flush()
 
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to parse file: {e!s}") from e
+    except DBAPIError as e:
+        # The driver's message contains SQL and row data, so do not return it
+        raise HTTPException(status_code=400, detail="Import rejected: a value is invalid or too long") from e
 
     return SuccessResponse(
         message=f"Import complete: {rows_inserted} inserted, {rows_processed - rows_inserted} failed",

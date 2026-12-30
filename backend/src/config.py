@@ -4,8 +4,18 @@ Uses Pydantic BaseSettings for validation and type coercion.
 """
 
 from functools import lru_cache
+from typing import Self
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# Published in this repository, so anyone could sign valid tokens with them
+PUBLIC_JWT_SECRETS = {
+    "change-this-in-production-use-a-long-random-string",
+    "dev-secret-key-change-in-production",
+    "dev-secret-key-change-in-production-use-openssl-rand-hex-32",
+}
+MIN_JWT_SECRET_LENGTH = 32
 
 
 class Settings(BaseSettings):
@@ -16,6 +26,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,  # a failed validation must not print secrets
     )
 
     # ── Application ──────────────────────────────────────────────
@@ -48,6 +59,8 @@ class Settings(BaseSettings):
     # ── File Uploads ─────────────────────────────────────────────
     UPLOAD_DIR: str = "uploads"
     MAX_UPLOAD_SIZE_MB: int = 50
+    MAX_XLSX_UNPACKED_MB: int = 100
+    MAX_IMPORT_ROWS: int = 10_000
     ALLOWED_FILE_TYPES: list[str] = [
         "application/pdf",
         "image/png",
@@ -78,6 +91,17 @@ class Settings(BaseSettings):
     LOG_FORMAT: str = "json"
     SENTRY_DSN: str = ""
     SENTRY_TRACES_SAMPLE_RATE: float = 0.1
+
+    @model_validator(mode="after")
+    def _require_private_jwt_secret(self) -> Self:
+        if self.ENVIRONMENT.lower() in ("development", "testing"):
+            return self
+        if self.JWT_SECRET_KEY in PUBLIC_JWT_SECRETS or len(self.JWT_SECRET_KEY) < MIN_JWT_SECRET_LENGTH:
+            raise ValueError(
+                f"JWT_SECRET_KEY must be a private value of at least {MIN_JWT_SECRET_LENGTH} characters "
+                f"when ENVIRONMENT={self.ENVIRONMENT}. Generate one with: openssl rand -hex 32"
+            )
+        return self
 
     @property
     def database_url_sync(self) -> str:

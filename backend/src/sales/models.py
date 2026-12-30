@@ -16,6 +16,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -201,8 +202,12 @@ class Invoice(TenantModel):
     """Financial invoice."""
 
     __tablename__ = "invoices"
+    __table_args__ = (
+        # Numbers are unique within a tenant, not across tenants
+        UniqueConstraint("org_id", "invoice_number", name="uq_invoices_org_id_invoice_number"),
+    )
 
-    invoice_number: Mapped[str] = mapped_column(String(50), unique=True, nullable=False, index=True)
+    invoice_number: Mapped[str] = mapped_column(String(50), nullable=False)
     customer_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("customers.id", ondelete="SET NULL"), nullable=True
     )

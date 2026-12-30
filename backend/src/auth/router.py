@@ -2,7 +2,7 @@
 Auth domain — API endpoints for authentication.
 """
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth.dependencies import get_current_user
@@ -17,10 +17,13 @@ from src.auth.schemas import (
     UserResponse,
 )
 from src.auth.service import AuthService
+from src.common.rate_limit import limiter
 from src.common.schemas import SuccessResponse
+from src.config import get_settings
 from src.database import get_db
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
+settings = get_settings()
 
 
 @router.post(
@@ -29,7 +32,8 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
     status_code=status.HTTP_201_CREATED,
     summary="Register a new user and organization",
 )
-async def register(data: RegisterRequest, db: AsyncSession = Depends(get_db)):
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+async def register(request: Request, data: RegisterRequest, db: AsyncSession = Depends(get_db)):
     """Create a new user account and organization."""
     service = AuthService(db)
     tokens = await service.register(data)
@@ -44,7 +48,8 @@ async def register(data: RegisterRequest, db: AsyncSession = Depends(get_db)):
     response_model=SuccessResponse[TokenResponse],
     summary="Authenticate and get tokens",
 )
-async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
+@limiter.limit(settings.RATE_LIMIT_AUTH)
+async def login(request: Request, data: LoginRequest, db: AsyncSession = Depends(get_db)):
     """Authenticate with email and password."""
     service = AuthService(db)
     tokens = await service.login(data)
@@ -59,7 +64,9 @@ async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
     response_model=SuccessResponse[TokenResponse],
     summary="Refresh access token",
 )
+@limiter.limit(settings.RATE_LIMIT_AUTH)
 async def refresh_token(
+    request: Request,
     data: RefreshTokenRequest,
     db: AsyncSession = Depends(get_db),
 ):
