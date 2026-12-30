@@ -6,43 +6,26 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_VERSION: "0.11.32"
+
+# Actions and the scanner image are pinned to exact versions, because a tag can be moved to
+# malicious code. The version in each comment is what the hash refers to.
 jobs:
-  # ── Backend ───────────────────────────────────────────────────
-  backend-lint:
-    name: Backend Lint & Type Check
+  backend:
+    name: Backend
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: backend
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
-
-      - name: Install dependencies
-        run: |
-          pip install --upgrade pip
-          pip install ruff mypy
-          pip install -r requirements.txt
-
-      - name: Lint with Ruff
-        run: ruff check src/
-
-      - name: Type check with MyPy
-        run: mypy src/ --ignore-missing-imports
-
-  backend-test:
-    name: Backend Tests
-    runs-on: ubuntu-latest
-    needs: backend-lint
-    defaults:
-      run:
-        working-directory: backend
-
     services:
       postgres:
         image: postgres:16-alpine
@@ -53,93 +36,98 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
+          --health-cmd "pg_isready -h 127.0.0.1"
+          --health-interval 5s
           --health-timeout 5s
-          --health-retries 5
-
+          --health-retries 10
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-          cache: "pip"
-
+          persist-credentials: false
       - name: Install dependencies
         run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Run tests
+          pipx install "uv==$UV_VERSION"
+          uv sync --locked
+      - name: Lint
+        run: uv run ruff check src/
+      - name: Type check
+        run: uv run mypy src/ --ignore-missing-imports
+      - name: Test
         env:
           DATABASE_URL: postgresql+asyncpg://test_user:test_password@localhost:5432/test_db
-          JWT_SECRET_KEY: test-secret-key
-        run: pytest tests/ -v --cov=src --cov-report=xml
+        run: uv run pytest -v --cov=src
 
-  # ── Frontend ──────────────────────────────────────────────────
-  frontend-lint:
-    name: Frontend Lint & Type Check
+  frontend:
+    name: Frontend
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: "20"
-          cache: "npm"
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
           cache-dependency-path: frontend/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
+      - run: npm ci --ignore-scripts
       - name: Lint
         run: npm run lint
-
       - name: Type check
         run: npm run check
-
-  frontend-test:
-    name: Frontend Tests
-    runs-on: ubuntu-latest
-    needs: frontend-lint
-    defaults:
-      run:
-        working-directory: frontend
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: "npm"
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run tests
-        run: npm run test:unit
-
-      - name: Build
+      - name: Test
+        run: npm test
+      - name: Build for Vercel
         run: npm run build
 
-  # ── Docker Build ──────────────────────────────────────────────
-  docker-build:
-    name: Docker Build Verification
+  dependency-audit:
+    name: Dependency Audit
     runs-on: ubuntu-latest
-    needs: [backend-test, frontend-test]
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Python
+        working-directory: backend
+        run: |
+          pipx install "uv==$UV_VERSION"
+          uv audit --locked
+      - name: npm
+        if: ${{ !cancelled() }}
+        working-directory: frontend
+        run: node scripts/audit.mjs
 
-      - name: Build backend image
-        run: docker build -t sme-backend ./backend
-
-      - name: Build frontend image
-        run: docker build -t sme-frontend ./frontend
+  docker:
+    name: Docker Build, Scan & Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # 0.77.0
+      TRIVY_IMAGE: aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build images
+        run: docker compose build backend frontend
+      - name: Start the stack
+        run: docker compose up --wait --wait-timeout 120 backend frontend
+      - name: Smoke test
+        run: ./scripts/smoke-test.sh
+      - name: Show logs
+        if: failure()
+        run: docker compose ps --all && docker compose logs --no-color
+      - name: Scan images for fixable vulnerabilities
+        if: ${{ !cancelled() }}
+        run: |
+          result=0
+          for image in sme-backend sme-frontend; do
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache \
+              "$TRIVY_IMAGE" image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+              --exit-code 1 --no-progress "$image" || result=1
+          done
+          exit $result

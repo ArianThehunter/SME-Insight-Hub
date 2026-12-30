@@ -23,6 +23,14 @@ def test_password_hashing():
     assert verify_password("WrongPassword", hashed) is False
 
 
+def test_passwords_longer_than_bcrypt_supports():
+    """Bengali letters take 3 bytes each, so 72 bytes is only 24 letters."""
+    password = "নিরাপদ" * 10
+    assert len(password.encode()) > 72
+    assert verify_password(password, hash_password(password)) is True
+    assert verify_password("ভুল" + password, hash_password(password)) is False
+
+
 def test_jwt_token_lifecycle():
     """Verify JWT access and refresh token creation, decoding, and type verification."""
     user_id = uuid.uuid4()

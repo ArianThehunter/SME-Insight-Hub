@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('$app/environment', () => ({ browser: true }));
+vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
+vi.mock('$env/dynamic/public', () => ({ env: { PUBLIC_API_URL: 'https://api.test/api/v1' } }));
 
-import { api, apiDownload, apiFetch } from './api';
+import { api, apiDownload, apiFetch, fetchProfile } from './api';
 
 /** Minimal Web Locks: callbacks for one name run one after another. */
 function createLocks() {
@@ -48,7 +50,8 @@ beforeEach(() => {
 	vi.stubGlobal('fetch', server.fetch);
 	vi.stubGlobal('localStorage', {
 		getItem: (key: string) => storage.get(key) ?? null,
-		setItem: (key: string, value: string) => storage.set(key, value)
+		setItem: (key: string, value: string) => storage.set(key, value),
+		removeItem: (key: string) => storage.delete(key)
 	});
 });
 
@@ -93,4 +96,44 @@ it('sends the token in a header, never in the URL, for downloads and uploads', a
 	const upload = server.calls.at(-1)!;
 	expect(upload.headers.get('Authorization')).toBe('Bearer access-2');
 	expect(upload.headers.has('Content-Type')).toBe(false);
+});
+
+it('sends requests to PUBLIC_API_URL', async () => {
+	vi.stubGlobal('navigator', {});
+	await api.get('/a');
+	expect(server.calls[0].url).toBe('https://api.test/api/v1/a');
+});
+
+describe('signing out', () => {
+	it.each([
+		['revokes the session on the server', false, 1],
+		['makes no request in demo mode', true, 0]
+	])('%s', async (_name, demo, requests) => {
+		vi.resetModules();
+		const { authStore } = await import('$lib/stores/auth.svelte');
+		if (demo) authStore.loginDemo();
+		else authStore.login('access-1', 'refresh-1', {} as any);
+		authStore.logout();
+
+		expect(server.fetch).toHaveBeenCalledTimes(requests);
+		if (requests) {
+			const [url, init] = server.fetch.mock.calls[0];
+			expect(url).toBe('https://api.test/api/v1/auth/revoke');
+			expect(JSON.parse(init!.body as string)).toEqual({ refresh_token: 'refresh-1' });
+		}
+		expect(storage.has('sme-refresh-token')).toBe(false);
+	});
+});
+
+it.each([
+	['nothing is stored', undefined],
+	['an old session is stored', 'old-token']
+])('loads the profile with the new token when %s', async (_name, stored) => {
+	storage.clear();
+	if (stored) storage.set('sme-access-token', stored);
+	server.fetch.mockResolvedValueOnce(Response.json({ data: { full_name: 'Rafiq' } }));
+
+	expect(await fetchProfile('new-token')).toEqual({ full_name: 'Rafiq' });
+	const headers = server.fetch.mock.calls[0][1]!.headers as Headers;
+	expect(headers.get('Authorization')).toBe('Bearer new-token');
 });

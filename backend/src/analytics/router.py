@@ -454,7 +454,7 @@ async def get_kpis(
 )
 async def get_chart_data(
     chart_id: str,
-    period: str = Query(default="12m", regex="^(1m|3m|6m|12m|ytd|all)$"),
+    period: str = Query(default="12m", pattern="^(1m|3m|6m|12m|ytd|all)$"),
     current_user: User = Depends(get_current_user),
 ):
     """Get data for a specific chart."""

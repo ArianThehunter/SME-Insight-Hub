@@ -2,7 +2,7 @@
 Auth domain — API endpoints for authentication.
 """
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.auth.dependencies import get_current_user
@@ -17,13 +17,11 @@ from src.auth.schemas import (
     UserResponse,
 )
 from src.auth.service import AuthService
-from src.common.rate_limit import limiter
+from src.common.rate_limit import limit_auth_attempts
 from src.common.schemas import SuccessResponse
-from src.config import get_settings
 from src.database import get_db
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
-settings = get_settings()
 
 
 @router.post(
@@ -31,9 +29,9 @@ settings = get_settings()
     response_model=SuccessResponse[TokenResponse],
     status_code=status.HTTP_201_CREATED,
     summary="Register a new user and organization",
+    dependencies=[Depends(limit_auth_attempts)],
 )
-@limiter.limit(settings.RATE_LIMIT_AUTH)
-async def register(request: Request, data: RegisterRequest, db: AsyncSession = Depends(get_db)):
+async def register(data: RegisterRequest, db: AsyncSession = Depends(get_db)):
     """Create a new user account and organization."""
     service = AuthService(db)
     tokens = await service.register(data)
@@ -47,9 +45,9 @@ async def register(request: Request, data: RegisterRequest, db: AsyncSession = D
     "/login",
     response_model=SuccessResponse[TokenResponse],
     summary="Authenticate and get tokens",
+    dependencies=[Depends(limit_auth_attempts)],
 )
-@limiter.limit(settings.RATE_LIMIT_AUTH)
-async def login(request: Request, data: LoginRequest, db: AsyncSession = Depends(get_db)):
+async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
     """Authenticate with email and password."""
     service = AuthService(db)
     tokens = await service.login(data)
@@ -63,10 +61,9 @@ async def login(request: Request, data: LoginRequest, db: AsyncSession = Depends
     "/refresh",
     response_model=SuccessResponse[TokenResponse],
     summary="Refresh access token",
+    dependencies=[Depends(limit_auth_attempts)],
 )
-@limiter.limit(settings.RATE_LIMIT_AUTH)
 async def refresh_token(
-    request: Request,
     data: RefreshTokenRequest,
     db: AsyncSession = Depends(get_db),
 ):
@@ -80,9 +77,25 @@ async def refresh_token(
 
 
 @router.post(
+    "/revoke",
+    response_model=SuccessResponse,
+    summary="Sign out one login",
+    dependencies=[Depends(limit_auth_attempts)],
+)
+async def revoke_token(data: RefreshTokenRequest, db: AsyncSession = Depends(get_db)):
+    """End the login a refresh token belongs to, leaving the user's other devices signed in.
+
+    Needs no access token, so signing out works after it expires. Always succeeds, so the
+    response does not reveal whether a token was valid.
+    """
+    await AuthService(db).revoke(data.refresh_token)
+    return SuccessResponse(message="Signed out")
+
+
+@router.post(
     "/logout",
     response_model=SuccessResponse,
-    summary="Logout and revoke tokens",
+    summary="Sign out everywhere",
 )
 async def logout(
     current_user: User = Depends(get_current_user),

@@ -15,16 +15,25 @@ settings = get_settings()
 
 
 # ── Password Hashing ─────────────────────────────────────────────
+# bcrypt only uses the first 72 bytes, and version 5 raises an error for anything longer.
+# Cutting here keeps long passwords working, including ones hashed by earlier versions.
+BCRYPT_MAX_BYTES = 72
+
+
+def _password_bytes(password: str) -> bytes:
+    return password.encode("utf-8")[:BCRYPT_MAX_BYTES]
+
+
 def hash_password(password: str) -> str:
     """Hash a password using bcrypt."""
     salt = bcrypt.gensalt(rounds=12)
-    return bcrypt.hashpw(password.encode("utf-8"), salt).decode("utf-8")
+    return bcrypt.hashpw(_password_bytes(password), salt).decode("utf-8")
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """Verify a password against its hash."""
     return bcrypt.checkpw(
-        plain_password.encode("utf-8"),
+        _password_bytes(plain_password),
         hashed_password.encode("utf-8"),
     )
 

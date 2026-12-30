@@ -26,7 +26,7 @@ os.environ["DATABASE_URL"] = os.getenv(
 from alembic.config import Config
 
 from alembic import command
-from src.common.rate_limit import limiter
+from src.common.rate_limit import storage as rate_limit_storage
 from src.database import Base, engine
 from src.main import create_app
 
@@ -72,7 +72,7 @@ async def api(migrated_db: None, client: AsyncClient) -> AsyncGenerator[AsyncCli
     tables = ", ".join(f'"{t.name}"' for t in Base.metadata.sorted_tables)
     async with engine.begin() as conn:
         await conn.execute(text(f"TRUNCATE {tables} CASCADE"))
-    limiter.reset()
+    rate_limit_storage.reset()
     yield client
     await engine.dispose()  # pooled connections belong to this test's event loop
 

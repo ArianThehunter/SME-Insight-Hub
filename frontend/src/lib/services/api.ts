@@ -3,8 +3,11 @@
  */
 
 import { browser } from '$app/environment';
+import { env } from '$env/dynamic/public';
+import type { UserProfile } from '$lib/stores/auth.svelte';
 
-const API_BASE = browser ? import.meta.env.PUBLIC_API_URL || '/api/v1' : '/api/v1';
+// Read when the app runs, not when it is built, so one image works in every environment
+const API_BASE = env.PUBLIC_API_URL || '/api/v1';
 
 export interface ApiResponse<T = unknown> {
 	success: boolean;
@@ -82,8 +85,9 @@ let refreshInFlight: Promise<string | null> | null = null;
  */
 async function apiRequest(endpoint: string, options: RequestInit = {}): Promise<Response> {
 	const url = `${API_BASE}${endpoint}`;
-	const token = getAccessToken();
 	const headers = new Headers(options.headers);
+	// A caller that sets its own token must not have it replaced by the stored one
+	const token = headers.has('Authorization') ? null : getAccessToken();
 
 	// The browser sets the multipart boundary itself for FormData
 	if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
@@ -140,6 +144,26 @@ export async function apiFetch<T = unknown>(
 /** Download a file without putting the access token in a URL. */
 export async function apiDownload(endpoint: string): Promise<Blob> {
 	return (await apiRequest(endpoint)).blob();
+}
+
+/**
+ * Load the profile for a token that is not stored yet, as when signing in.
+ */
+export async function fetchProfile(accessToken: string): Promise<UserProfile> {
+	const headers = { Authorization: `Bearer ${accessToken}` };
+	return (await apiFetch<{ data: UserProfile }>('/auth/me', { headers })).data;
+}
+
+/**
+ * End a login on the server. Best effort: signing out locally must work even when offline.
+ */
+export function revokeSession(refreshToken: string): void {
+	fetch(`${API_BASE}/auth/revoke`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ refresh_token: refreshToken }),
+		keepalive: true // finish even if the page closes
+	}).catch(() => {});
 }
 
 // ── Convenience Methods ──────────────────────────────────────────

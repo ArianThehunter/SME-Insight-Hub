@@ -1,0 +1,14 @@
+.venv
+.env
+.env.*
+__pycache__
+*.pyc
+.coverage
+coverage.xml
+.mypy_cache
+.pytest_cache
+.ruff_cache
+tests
+uploads
+Dockerfile
+.dockerignore

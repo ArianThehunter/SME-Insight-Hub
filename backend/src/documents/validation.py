@@ -37,7 +37,7 @@ async def read_limited(file: UploadFile, max_bytes: int) -> bytes:
         size += len(chunk)
         if size > max_bytes:
             raise HTTPException(
-                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                status.HTTP_413_CONTENT_TOO_LARGE,
                 f"File exceeds maximum size of {max_bytes // (1024 * 1024)}MB",
             )
         chunks.append(chunk)
@@ -59,7 +59,7 @@ def _is_xlsx(content: bytes, max_unpacked_bytes: int) -> bool:
         return False
     # zipfile never yields more than the declared size, so declared sizes are a safe bound
     if sum(entry.file_size for entry in entries) > max_unpacked_bytes:
-        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, "Spreadsheet is too large when unpacked")
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, "Spreadsheet is too large when unpacked")
     return {"[Content_Types].xml", "xl/workbook.xml"} <= {entry.filename for entry in entries}
 
 
@@ -104,6 +104,6 @@ def parse_rows(content: bytes, mime_type: str, max_rows: int) -> list[dict[str, 
 
     if len(rows) > max_rows:
         raise HTTPException(
-            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, f"Import is limited to {max_rows} rows per file"
+            status.HTTP_413_CONTENT_TOO_LARGE, f"Import is limited to {max_rows} rows per file"
         )
     return rows

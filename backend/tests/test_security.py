@@ -66,7 +66,7 @@ async def test_login_attempts_are_limited(api: AsyncClient):
     responses = [await api.post("/api/v1/auth/login", json=body, headers=origin) for _ in range(11)]
     assert [r.status_code for r in responses] == [401] * 10 + [429]
     assert "Too many requests" in responses[-1].json()["message"]
-    assert responses[-1].headers["Retry-After"] == "60"
+    assert 1 <= int(responses[-1].headers["Retry-After"]) <= 60
     # Without this header a browser hides the response from the frontend
     assert responses[-1].headers["access-control-allow-origin"] == origin["Origin"]
 
@@ -75,7 +75,8 @@ async def test_overall_limit_is_shared_across_endpoints_but_exempts_health(api: 
     paths = ["/api/v1/auth/me", "/api/v1/sales/customers"]
     statuses = [(await api.get(paths[n % 2])).status_code for n in range(101)]
     assert statuses == [401] * 100 + [429]
-    assert (await api.get("/health")).status_code == 200
+    for path in ("/health", "/healthz", "/readyz"):
+        assert (await api.get(path)).status_code == 200, path
 
 
 # ── File contents ─────────────────────────────────────────────────
@@ -239,3 +240,20 @@ async def test_simultaneous_refreshes_cannot_both_keep_a_session(api: AsyncClien
     assert sorted(status for status, _ in results) == [200, 401, 401, 401]
     survivor = next(new for status, new in results if status == 200)
     assert (await refresh(api, survivor))[0] == 401
+
+
+async def test_revoke_ends_one_login_and_reveals_nothing(api: AsyncClient, register_org: RegisterOrg):
+    await register_org("a")
+    this_device, other_device = await login(api), await login(api)
+    _, newest = await refresh(api, this_device)
+
+    # An older token from the same login works too: a refresh may be in flight during sign-out
+    for token in (this_device, "not-a-token"):
+        response = await api.post("/api/v1/auth/revoke", json={"refresh_token": token})
+        assert (response.status_code, response.json()["message"]) == (200, "Signed out")
+
+    assert (await refresh(api, newest))[0] == 401
+    assert (await refresh(api, other_device))[0] == 200
+    async with async_session_factory() as db:  # signing out is not an attack
+        events = await db.scalars(select(AuditLog).where(AuditLog.action == "refresh_token_reuse"))
+        assert events.all() == []
