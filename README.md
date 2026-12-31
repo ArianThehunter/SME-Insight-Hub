@@ -45,6 +45,7 @@ SME-Insight-Hub/
 │   ├── tests/         # Unit and PostgreSQL integration tests
 │   └── uploads/       # File upload storage
 ├── .github/workflows/ # CI/CD pipelines
+├── scripts/           # Smoke test for a running stack
 ├── docker-compose.yml # Multi-service Docker setup
 ├── .env.example       # Environment variable template
 └── LICENSE
@@ -52,42 +53,75 @@ SME-Insight-Hub/
 
 ---
 
-## Running the Backend
+## Running It
+
+Everything, in containers (needs Docker Compose 2.24 or newer):
 
 ```bash
-docker compose up -d postgres
-docker compose run --rm backend alembic upgrade head   # create or update the schema
-docker compose up -d backend                           # http://localhost:8000/docs
+docker compose up --build
 ```
 
-The API never creates tables itself, so run the migration step after every pull that adds a
-file to `backend/alembic/versions/`. `python seed.py`, run from `backend/`, migrates and then loads demo data.
+This starts PostgreSQL, applies the database migrations, then starts the API at
+http://localhost:8000/docs and the site at http://localhost:5173.
 
-After changing a model, generate a migration and review it before committing:
+For development, with live reload:
 
 ```bash
-cd backend && alembic revision --autogenerate -m "describe the change"
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build backend
+```
+
+```bash
+cd frontend && npm ci --ignore-scripts && PUBLIC_API_URL=http://localhost:8000/api/v1 npm run dev
+```
+
+The backend's Python packages are locked with [uv](https://docs.astral.sh/uv/). To use it without
+Docker, run commands from `backend/` with `uv run`. For example, `uv run python seed.py` migrates the
+database in `DATABASE_URL` and loads demo data.
+
+### Database migrations
+
+The API never creates or changes tables itself, and reports itself as not ready until every migration
+is applied. After changing a model, generate a migration and review it before committing:
+
+```bash
+cd backend && uv run alembic revision --autogenerate -m "describe the change"
 ```
 
 ### Deploying
 
-Set `ENVIRONMENT=production` and a private `JWT_SECRET_KEY` (`openssl rand -hex 32`); the API refuses
-to start in production without one. Behind a reverse proxy, also set `FORWARDED_ALLOW_IPS` so rate
-limits see real client addresses. [.env.example](.env.example) describes every setting.
+Run `alembic upgrade head` from the backend image before starting the new version. Set
+`ENVIRONMENT=production` and a private `JWT_SECRET_KEY` (`openssl rand -hex 32`); the API refuses to
+start in production without one. Behind a reverse proxy, also set `FORWARDED_ALLOW_IPS` so rate
+limits see real client addresses. Set `PUBLIC_API_URL` on the frontend to the API's public address,
+and add the site's address to `CORS_ORIGINS` on the API. [.env.example](.env.example) describes every
+setting.
+
+| Endpoint | Use it for |
+|---|---|
+| `/healthz` | Restarting a container that stopped responding |
+| `/readyz` | Sending traffic only when the database is reachable and migrated |
 
 ### Tests
 
-The integration tests make real HTTP requests against a real PostgreSQL 16, and fail rather than
-skip without one. They **erase** the database in `DATABASE_URL`, so they refuse any database whose
+The backend's integration tests make real HTTP requests against a real PostgreSQL 16, and fail rather
+than skip without one. They **erase** the database in `DATABASE_URL`, so they refuse any database whose
 name does not contain `test`.
 
 ```bash
-cd backend
-DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/test_db pytest
+cd backend && DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/test_db uv run pytest
 ```
 
-They cover registration, token rotation and reuse, orders, invoice numbering, tenant isolation, rate
-limits, malicious uploads, and whether the migrations match the models. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
+```bash
+cd frontend && npm test
+```
+
+```bash
+docker compose up --build --wait backend frontend && ./scripts/smoke-test.sh
+```
+
+CI runs all of these on every pull request, and also fails on known vulnerabilities in the
+dependencies or on fixable high-severity ones in the images. See [ARCHITECTURE.md](ARCHITECTURE.md)
+for the design.
 
 ---
 
@@ -98,7 +132,7 @@ limits, malicious uploads, and whether the migrations match the models. See [ARC
 - **Async API** — FastAPI with `asyncpg` for non-blocking database queries.
 - **Containerized** — Full Docker Compose setup for reproducible local development and deployment.
 - **Rate Limiting** — 100 requests per minute per client, and 10 per minute on each of login, registration and token refresh.
-- **CI/CD** — Automated workflows via GitHub Actions.
+- **CI/CD** — GitHub Actions runs tests, dependency audits, image scans and a smoke test of the full stack.
 
 
 ## License

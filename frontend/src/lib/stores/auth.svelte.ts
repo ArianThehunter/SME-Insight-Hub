@@ -4,6 +4,7 @@
 
 import { browser } from '$app/environment';
 import { goto } from '$app/navigation';
+import { revokeSession } from '$lib/services/api';
 
 export interface UserProfile {
 	id: string;
@@ -120,6 +121,8 @@ function createAuthStore() {
 		},
 
 		logout() {
+			const refreshToken = browser && !isDemo && localStorage.getItem('sme-refresh-token');
+			if (refreshToken) revokeSession(refreshToken);
 			accessToken = null;
 			user = null;
 			isDemo = false;

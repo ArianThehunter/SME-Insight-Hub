@@ -8,8 +8,6 @@ from typing import Any, cast
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi.errors import RateLimitExceeded
-from slowapi.middleware import SlowAPIMiddleware
 
 from src.common.exceptions import (
     AppException,
@@ -17,7 +15,8 @@ from src.common.exceptions import (
     generic_exception_handler,
     http_exception_handler,
 )
-from src.common.rate_limit import limiter, rate_limit_exceeded_handler
+from src.common.health import router as health_router
+from src.common.rate_limit import RateLimitMiddleware
 from src.config import PUBLIC_JWT_SECRETS, get_settings
 from src.middleware.body_limit import BodySizeLimitMiddleware
 from src.middleware.logging import RequestLoggingMiddleware
@@ -42,7 +41,7 @@ if settings.SENTRY_DSN:
         environment=settings.ENVIRONMENT,
         traces_sample_rate=settings.SENTRY_TRACES_SAMPLE_RATE,
         integrations=[
-            FastApiIntegration(transaction_style="endpoint"),
+            FastApiIntegration(),
             SqlalchemyIntegration(),
         ],
     )
@@ -99,9 +98,7 @@ def create_app() -> FastAPI:
     # Allow 1MB on top of the file limit for multipart framing
     app.add_middleware(BodySizeLimitMiddleware, max_bytes=(settings.MAX_UPLOAD_SIZE_MB + 1) * 1024 * 1024)
 
-    app.state.limiter = limiter
-    app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
-    app.add_middleware(SlowAPIMiddleware)
+    app.add_middleware(RateLimitMiddleware)
 
     app.add_middleware(RequestLoggingMiddleware)
 
@@ -135,9 +132,10 @@ def create_app() -> FastAPI:
 
 
 
+    app.include_router(health_router)
+
     # ── Health Check ──────────────────────────────────────────
     @app.get("/health", tags=["Health"])
-    @limiter.exempt
     async def health_check():
         """Application health check endpoint."""
         return {

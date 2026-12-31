@@ -1,0 +1,6 @@
+# Live reload for backend code. For the frontend, run `npm run dev` in frontend/ instead.
+services:
+  backend:
+    command: ["uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    volumes:
+      - ./backend/src:/app/src:ro

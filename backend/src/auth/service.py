@@ -139,7 +139,7 @@ class AuthService:
         if not stored_token:
             raise AuthenticationError("Token has been revoked")
         if stored_token.is_revoked:
-            await self._revoke_family(stored_token)
+            await self._handle_reuse(stored_token)
             raise AuthenticationError("Token has been revoked")
 
         # Revoke old token
@@ -157,6 +157,16 @@ class AuthService:
 
         # Generate new token pair
         return await self._create_token_pair(user_obj, family_id=stored_token.family_id)
+
+    async def revoke(self, refresh_token_str: str) -> None:
+        """End the login that a refresh token belongs to. Unknown tokens are ignored."""
+        result = await self.db.execute(
+            select(RefreshToken).where(RefreshToken.token_hash == self._hash_token(refresh_token_str))
+        )
+        stored_token = result.scalar_one_or_none()
+        if stored_token:
+            await self._lock_user_tokens(stored_token.user_id)
+            await self._revoke_family(stored_token)
 
     async def logout(self, user_id: uuid.UUID) -> None:
         """Revoke all refresh tokens for a user."""
@@ -188,16 +198,20 @@ class AuthService:
         """Make token changes for one user run one at a time, until the transaction ends."""
         await self.db.execute(select(User.id).where(User.id == user_id).with_for_update(key_share=True))
 
-    async def _revoke_family(self, token: RefreshToken) -> None:
-        """Revoke every live token descended from the same login as `token`."""
+    async def _revoke_family(self, token: RefreshToken) -> bool:
+        """Revoke every live token from the same login as `token`. Returns whether there were any."""
         revoked = await self.db.execute(
             update(RefreshToken)
             .where(RefreshToken.family_id == token.family_id, RefreshToken.is_revoked.is_(False))
             .values(is_revoked=True)
             .returning(RefreshToken.id)
         )
-        if not revoked.all():
-            return  # already ended, for example by logging out
+        return bool(revoked.all())
+
+    async def _handle_reuse(self, token: RefreshToken) -> None:
+        """End a login whose old refresh token was presented again."""
+        if not await self._revoke_family(token):
+            return  # already ended, for example by signing out
         org_id = await self.db.scalar(select(User.org_id).where(User.id == token.user_id))
         if org_id:
             await self._log_action(org_id, token.user_id, "refresh_token_reuse", "user", str(token.user_id))

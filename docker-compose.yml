@@ -1,70 +1,95 @@
-version: "3.9"
+# The whole stack, running the same images as production:
+#   docker compose up --build
+# For backend live reload, add the development file:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+
+x-hardening: &hardening
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-backend: &backend
+  build: ./backend
+  image: sme-backend
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-sme_user}:${POSTGRES_PASSWORD:-sme_password}@postgres:5432/${POSTGRES_DB:-sme_insight_hub}
+    JWT_SECRET_KEY: ${JWT_SECRET_KEY:-dev-secret-key-change-in-production}
+    ENVIRONMENT: ${ENVIRONMENT:-development}
 
 services:
-  # ── PostgreSQL Database ──────────────────────────────────────
   postgres:
     image: postgres:16-alpine
-    container_name: sme-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-sme_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sme_password}
       POSTGRES_DB: ${POSTGRES_DB:-sme_insight_hub}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432" # this machine only: the default password is public
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sme_user} -d ${POSTGRES_DB:-sme_insight_hub}"]
-      interval: 10s
+      # -h: ignore the temporary socket-only server that runs during first-time setup
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-sme_user} -d ${POSTGRES_DB:-sme_insight_hub}"]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
     restart: unless-stopped
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
 
-  # ── FastAPI Backend ──────────────────────────────────────────
-  backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: sme-backend
-    environment:
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-sme_user}:${POSTGRES_PASSWORD:-sme_password}@postgres:5432/${POSTGRES_DB:-sme_insight_hub}
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-dev-secret-key-change-in-production}
-      - CORS_ORIGINS=${CORS_ORIGINS:-["http://localhost:5173","http://localhost:3000"]}
-      - ENVIRONMENT=${ENVIRONMENT:-development}
-      - DEBUG=${DEBUG:-true}
-      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
-    ports:
-      - "8000:8000"
-    volumes:
-      - ./backend/src:/app/src
-      - ./backend/uploads:/app/uploads
+  # Runs once and must succeed before the API starts
+  migrate:
+    <<: [*backend, *hardening]
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    healthcheck:
+      disable: true
     depends_on:
       postgres:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-    restart: unless-stopped
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
 
-  # ── SvelteKit Frontend ──────────────────────────────────────
+  backend:
+    <<: [*backend, *hardening]
+    ports:
+      - "8000:8000"
+    volumes:
+      - uploads_data:/app/uploads
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 768M }
+
   frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    container_name: sme-frontend
+    <<: *hardening
+    build: ./frontend
+    image: sme-frontend
     environment:
-      - PUBLIC_API_URL=http://backend:8000/api/v1
+      # The browser calls the API, so this must be an address the browser can reach
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8000/api/v1}
     ports:
       - "5173:5173"
-    volumes:
-      - ./frontend/src:/app/src
-      - ./frontend/static:/app/static
     depends_on:
-      - backend
-    restart: unless-stopped
+      backend:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
 
 volumes:
   postgres_data:
-    driver: local
+  uploads_data:

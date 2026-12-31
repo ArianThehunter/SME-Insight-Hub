@@ -186,9 +186,9 @@ async def process_document(
 
         if doc.mime_type == "application/pdf":
             try:
-                import PyPDF2
+                import pypdf
                 with open(doc.file_path, "rb") as f:
-                    reader = PyPDF2.PdfReader(f)
+                    reader = pypdf.PdfReader(f)
                     text = "\n".join(page.extract_text() or "" for page in reader.pages)
                 doc.raw_text = text[:10000]  # Limit stored text
                 doc.status = DocumentStatus.OCR_COMPLETE.value

@@ -6,7 +6,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { authStore } from '$lib/stores/auth.svelte';
-	import { api } from '$lib/services/api';
+	import { api, fetchProfile } from '$lib/services/api';
 	import { Eye, EyeOff, LogIn, Zap, BarChart3, Shield, Globe, FlaskConical } from '@lucide/svelte';
 
 	let email = $state('');
@@ -35,8 +35,7 @@
 			const { access_token, refresh_token } = (tokenRes as any).data;
 
 			// Fetch full user profile
-			const meRes = await api.get<{ data: any }>('/auth/me');
-			const userProfile = (meRes as any).data;
+			const userProfile = await fetchProfile(access_token);
 
 			authStore.login(access_token, refresh_token, userProfile);
 			await goto('/dashboard');
