@@ -14,11 +14,7 @@ const ACCEPTED = {
 	'GHSA-27mw-82g8-phjj': '@sveltejs/kit: script injection through prerendered page headers',
 	'GHSA-jf9x-2fg2-hx4w': '@sveltejs/adapter-vercel: prerendered paths read as patterns',
 	// Affects Vercel only, and pages here hold no per-user data: it is all loaded by the browser
-	'GHSA-9pq4-5hcf-288c': '@sveltejs/adapter-vercel: cache poisoning',
-	// Runs only while building, on our own file names
-	'GHSA-3g3m-2fjr-6pw4': 'glob: traversal after a timeout',
-	'GHSA-g3hv-75wg-m249': 'minimatch: denial of service',
-	'GHSA-c859-jr93-m5j4': 'minimatch: imprecise escape()'
+	'GHSA-9pq4-5hcf-288c': '@sveltejs/adapter-vercel: cache poisoning'
 };
 
 const { stdout, stderr } = spawnSync('npm', ['audit', '--json'], { encoding: 'utf8' });
